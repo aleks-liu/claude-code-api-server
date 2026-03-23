@@ -518,6 +518,7 @@ def cmd_mcp_install(args, config: Config, console: Console) -> None:
     name = getattr(args, "name", None)
     description = getattr(args, "description", "") or ""
     pip = getattr(args, "pip", False)
+    timeout = getattr(args, "timeout", None)
 
     if config.dry_run:
         console.info(f"[dry-run] Would install MCP package '{package}'")
@@ -528,7 +529,8 @@ def cmd_mcp_install(args, config: Config, console: Console) -> None:
             return
 
     console.step(f"Installing '{package}' (this may take a moment)...")
-    result = api.install_mcp(package, name=name, description=description, pip=pip)
+    result = api.install_mcp(package, name=name, description=description,
+                             pip=pip, timeout_seconds=timeout)
 
     if config.json_mode:
         console.json_output(result)
@@ -1183,6 +1185,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pip", action="store_true", help="Use pip instead of npm")
     p.add_argument("--name", help="Override server name")
     p.add_argument("--description", help="Description")
+    p.add_argument("--timeout", type=int, default=None, metavar="SECONDS",
+                   help="Install timeout in seconds (10-600, default: server setting)")
     p.set_defaults(func=cmd_mcp_install)
 
     p = mcp_sub.add_parser("remove", help="Remove MCP server")

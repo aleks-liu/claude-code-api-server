@@ -252,6 +252,100 @@ class ClaudeRunner:
             return client.security_profile
         return None
 
+    async def _preflight_api_check(self, job_id: str) -> None:
+        """
+        Verify that the Anthropic API (or configured endpoint) is reachable
+        before launching the Claude Code CLI.
+
+        Performs an HTTP HEAD request with a short timeout.  Any HTTP response
+        (including 4xx/5xx) is treated as success — only connection-level
+        failures (timeout, DNS, connection refused, TLS errors) cause the
+        check to fail.
+
+        Raises:
+            ExecutionError: If the endpoint is unreachable.
+        """
+        import httpx
+
+        preflight_url = self._settings.preflight_url
+        if not preflight_url.strip():
+            logger.debug("preflight_check_disabled", job_id=job_id)
+            return
+
+        timeout = self._settings.preflight_timeout
+
+        # Build proxy mapping from upstream proxy settings
+        proxy_url: str | None = None
+        if preflight_url.startswith("https"):
+            if self._settings.upstream_https_proxy.strip():
+                proxy_url = self._settings.upstream_https_proxy.strip()
+        else:
+            if self._settings.upstream_http_proxy.strip():
+                proxy_url = self._settings.upstream_http_proxy.strip()
+
+        logger.info(
+            "preflight_check_starting",
+            job_id=job_id,
+            url=preflight_url,
+            timeout=timeout,
+            proxy=proxy_url is not None,
+        )
+
+        try:
+            async with httpx.AsyncClient(
+                proxy=proxy_url,
+                timeout=httpx.Timeout(timeout),
+                verify=True,
+            ) as client:
+                response = await client.head(preflight_url)
+
+            logger.info(
+                "preflight_check_passed",
+                job_id=job_id,
+                url=preflight_url,
+                status_code=response.status_code,
+            )
+
+        except httpx.TimeoutException as exc:
+            logger.error(
+                "preflight_check_failed",
+                job_id=job_id,
+                url=preflight_url,
+                error_type="timeout",
+                error=str(exc),
+            )
+            raise ExecutionError(
+                f"Pre-flight connectivity check failed: connection to "
+                f"{preflight_url} timed out after {timeout}s. "
+                f"The Anthropic API appears unreachable from this server."
+            ) from exc
+
+        except httpx.ConnectError as exc:
+            logger.error(
+                "preflight_check_failed",
+                job_id=job_id,
+                url=preflight_url,
+                error_type="connect_error",
+                error=str(exc),
+            )
+            raise ExecutionError(
+                f"Pre-flight connectivity check failed: cannot connect to "
+                f"{preflight_url}. Error: {exc}"
+            ) from exc
+
+        except httpx.HTTPError as exc:
+            logger.error(
+                "preflight_check_failed",
+                job_id=job_id,
+                url=preflight_url,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            raise ExecutionError(
+                f"Pre-flight connectivity check failed for "
+                f"{preflight_url}. Error: {exc}"
+            ) from exc
+
     async def run(
         self,
         job_meta: JobMeta,
@@ -391,6 +485,14 @@ class ClaudeRunner:
                 ),
             )
             mcp_config = McpConfig()
+
+        # =================================================================
+        # Pre-flight API connectivity check
+        # =================================================================
+        # Verify the Anthropic API is reachable before spending time on
+        # proxy/sandbox setup and CLI launch.  Fails the job immediately
+        # with a diagnostic message if the endpoint is unreachable.
+        await self._preflight_api_check(job_id)
 
         # =================================================================
         # Per-job network proxy
@@ -833,28 +935,54 @@ class ClaudeRunner:
         )
 
         try:
-            async with ClaudeSDKClient(options=options) as client:
-                await client.query(framed_prompt)
+            # Proactive timeout: asyncio.timeout() enforces the deadline
+            # regardless of whether the SDK produces messages.  Without
+            # this, a hung CLI subprocess keeps the job in RUNNING state
+            # indefinitely — the reactive check inside the loop only
+            # fires when a message arrives.
+            async with asyncio.timeout(job_meta.timeout_seconds):
+                async with ClaudeSDKClient(options=options) as client:
+                    await client.query(framed_prompt)
 
-                async for message in client.receive_response():
-                    messages_received.append(message)
+                    async for message in client.receive_response():
+                        messages_received.append(message)
 
-                    # Check timeout
-                    if time.monotonic() > deadline:
-                        logger.warning("job_timeout_reached", job_id=job_id)
-                        await client.interrupt()
-                        is_timeout = True
-                        break
+                        # Reactive timeout: graceful interrupt when messages
+                        # are flowing.  Calls client.interrupt() which asks
+                        # the CLI to stop and return partial results.  If no
+                        # messages arrive, the outer asyncio.timeout() fires
+                        # instead.
+                        if time.monotonic() > deadline:
+                            logger.warning("job_timeout_reached", job_id=job_id)
+                            await client.interrupt()
+                            is_timeout = True
+                            break
 
-                    # Process message types
-                    if isinstance(message, AssistantMessage):
-                        for block in message.content:
-                            if isinstance(block, TextBlock):
-                                output_parts.append(block.text)
+                        # Process message types
+                        if isinstance(message, AssistantMessage):
+                            for block in message.content:
+                                if isinstance(block, TextBlock):
+                                    output_parts.append(block.text)
 
-                    elif isinstance(message, ResultMessage):
-                        result_message = message
+                        elif isinstance(message, ResultMessage):
+                            result_message = message
 
+        except TimeoutError:
+            # Hard timeout: no messages arrived before the deadline, or the
+            # graceful interrupt didn't complete in time.  asyncio.timeout()
+            # cancelled the task; ClaudeSDKClient.__aexit__() terminated
+            # the subprocess.
+            logger.warning(
+                "job_hard_timeout",
+                job_id=job_id,
+                timeout_seconds=job_meta.timeout_seconds,
+                elapsed_ms=int((time.monotonic() - start_time) * 1000),
+                message=(
+                    "Job exceeded timeout (proactive enforcement). "
+                    "The CLI subprocess was terminated."
+                ),
+            )
+            is_timeout = True
         except asyncio.CancelledError:
             logger.warning("job_cancelled", job_id=job_id)
             error = "Job was cancelled"

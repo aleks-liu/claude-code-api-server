@@ -244,6 +244,26 @@ class Settings(BaseSettings):
 
 
     # ==========================================================================
+    # Pre-flight Check Settings
+    # ==========================================================================
+
+    preflight_url: str = Field(
+        default="https://api.anthropic.com",
+        description=(
+            "URL to check for API connectivity before launching each job. "
+            "An HTTP HEAD request is sent with a short timeout. Any HTTP "
+            "response (including 4xx) means the endpoint is reachable. "
+            "Set to empty string to disable the pre-flight check."
+        ),
+    )
+    preflight_timeout: int = Field(
+        default=5,
+        ge=1,
+        le=30,
+        description="Timeout in seconds for the pre-flight connectivity check.",
+    )
+
+    # ==========================================================================
     # MCP Server Settings
     # ==========================================================================
 
@@ -252,6 +272,19 @@ class Settings(BaseSettings):
         ge=5,
         le=120,
         description="Timeout in seconds for each MCP server health check",
+    )
+    mcp_install_timeout: int = Field(
+        default=59,
+        ge=10,
+        le=600,
+        description=(
+            "Default timeout in seconds for npm/pip install subprocesses when "
+            "installing MCP server packages. Set below your reverse proxy timeout "
+            "(e.g., nginx proxy_read_timeout, typically 60s) to ensure CCAS "
+            "responds with a diagnostic error before the proxy times out. "
+            "Can be overridden per-request via the timeout_seconds field "
+            "in the install API request."
+        ),
     )
 
     # ==========================================================================

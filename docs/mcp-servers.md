@@ -46,6 +46,8 @@ curl -X POST http://localhost:8000/v1/admin/mcp/install \
 
 The package is installed into `/data/mcp/npm/node_modules/`. The server name is auto-derived (e.g., `sequential-thinking`), or you can specify it with the `"name"` field.
 
+> **Proxy support:** In environments with restricted egress, `npm install` and `pip install` automatically use `CCAS_UPSTREAM_HTTP_PROXY`/`CCAS_UPSTREAM_HTTPS_PROXY` when configured. No additional setup is needed.
+
 ---
 
 ## Install an MCP Server (pip)

@@ -148,14 +148,18 @@ class AdminApiClient(_BaseApiClient):
         return self._request("POST", "/v1/admin/mcp", json=payload).json()
 
     def install_mcp(self, package: str, name: str | None = None,
-                    description: str = "", pip: bool = False) -> dict:
+                    description: str = "", pip: bool = False,
+                    timeout_seconds: int | None = None) -> dict:
         payload: dict[str, Any] = {"package": package, "pip": pip}
         if name:
             payload["name"] = name
         if description:
             payload["description"] = description
+        if timeout_seconds is not None:
+            payload["timeout_seconds"] = timeout_seconds
+        http_timeout = max(timeout_seconds or 120, 120) + 30
         return self._request(
-            "POST", "/v1/admin/mcp/install", json=payload, timeout=120,
+            "POST", "/v1/admin/mcp/install", json=payload, timeout=http_timeout,
         ).json()
 
     def remove_mcp(self, name: str, keep_package: bool = False) -> None:

@@ -187,3 +187,26 @@ def test_health_check_specific_server(api, admin_headers):
 def test_health_check_not_found(api, admin_headers):
     resp = api.post(f"/v1/admin/mcp/nonexistent-{random_suffix()}/health-check", headers=admin_headers)
     assert resp.status_code == 404
+
+
+# =============================================================================
+# Install endpoint — timeout_seconds validation
+# =============================================================================
+
+
+def test_install_timeout_below_minimum_returns_422(api, admin_headers):
+    """Pydantic rejects timeout_seconds below 10 before any install attempt."""
+    resp = api.post("/v1/admin/mcp/install", headers=admin_headers, json={
+        "package": "some-fake-package",
+        "timeout_seconds": 5,
+    })
+    assert resp.status_code == 422
+
+
+def test_install_timeout_above_maximum_returns_422(api, admin_headers):
+    """Pydantic rejects timeout_seconds above 600 before any install attempt."""
+    resp = api.post("/v1/admin/mcp/install", headers=admin_headers, json={
+        "package": "some-fake-package",
+        "timeout_seconds": 999,
+    })
+    assert resp.status_code == 422

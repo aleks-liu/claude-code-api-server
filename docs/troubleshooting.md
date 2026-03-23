@@ -155,6 +155,16 @@ Fix: For npm packages, verify installation: ls /data/mcp/npm/node_modules/<packa
      Reinstall via admin API: DELETE /v1/admin/mcp/<name>, then POST /v1/admin/mcp/install
 ```
 
+### MCP install times out with ETIMEDOUT behind corporate proxy
+
+```
+Cause: npm/pip cannot reach the package registry because CCAS upstream proxy settings
+       are not configured.
+Fix: Set CCAS_UPSTREAM_HTTPS_PROXY (and optionally CCAS_UPSTREAM_HTTP_PROXY) to your
+     corporate proxy. These are automatically passed to npm/pip install subprocesses.
+     Example: CCAS_UPSTREAM_HTTPS_PROXY=http://proxy.corp.net:3128
+```
+
 ### MCP tools not appearing in job results
 
 ```

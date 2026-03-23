@@ -1,7 +1,7 @@
 # Claude Code API Server - Dependencies
 
 # Web Framework
-fastapi==0.133.1
+fastapi==0.135.1
 uvicorn[standard]==0.41.0
 python-multipart==0.0.22
 
@@ -22,7 +22,10 @@ PyYAML==6.0.3
 structlog==25.5.0
 
 # Claude Agent SDK
-claude-agent-sdk==0.1.43
+claude-agent-sdk==0.1.48
+
+# HTTP client (pre-flight API connectivity check)
+httpx>=0.24
 
 # Rate limiting
 slowapi==0.1.9

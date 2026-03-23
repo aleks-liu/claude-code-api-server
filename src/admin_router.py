@@ -908,13 +908,23 @@ async def install_mcp_server(
         )
 
     mcp_dir = settings.mcp_dir
+    install_timeout = request.timeout_seconds or settings.mcp_install_timeout
     installer = install_npm_package if pkg_manager == "npm" else install_pip_package
 
     try:
         entry = await asyncio.to_thread(
-            installer, mcp_manager, mcp_dir, package, server_name, request.description
+            installer, mcp_manager, mcp_dir, package, server_name,
+            request.description, install_timeout,
         )
     except InstallError as e:
+        logger.error(
+            "admin_mcp_install_failed",
+            server_name=server_name,
+            package=package,
+            package_manager=pkg_manager,
+            by_admin=admin.client_id,
+            error=str(e)[:500],
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(e),

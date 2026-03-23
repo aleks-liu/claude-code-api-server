@@ -864,6 +864,16 @@ class InstallMcpServerRequest(BaseModel):
     )
     description: str = Field(default="", max_length=1000)
     pip: bool = False
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=10,
+        le=600,
+        description=(
+            "Install timeout in seconds. If not specified, uses the server "
+            "default (CCAS_MCP_INSTALL_TIMEOUT, typically 59s). Increase for "
+            "large packages that need more time to download and install."
+        ),
+    )
 
 
 class McpServerResponse(BaseModel):

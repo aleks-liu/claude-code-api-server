@@ -40,6 +40,125 @@ class UninstallError(Exception):
 
 
 # =============================================================================
+# Proxy Environment
+# =============================================================================
+
+
+def _classify_install_error(stderr: str, pkg_manager: str) -> tuple[str, str]:
+    """
+    Classify a package install error from stderr output.
+
+    Matches protocol-level error signatures (POSIX errno codes, TLS
+    error strings) to produce an actionable diagnosis. Does NOT match
+    on registry URLs — patterns are fundamental and stable.
+
+    Args:
+        stderr: Raw stderr output from the failed subprocess.
+        pkg_manager: "npm" or "pip".
+
+    Returns:
+        Tuple of (category, hint):
+        - category: "network", "tls", "not_found", "permission", "unknown"
+        - hint: Actionable guidance string (empty for "unknown")
+    """
+    stderr_upper = stderr.upper()
+
+    # Network errors (POSIX errno codes and Python connection errors)
+    network_patterns = [
+        "ETIMEDOUT", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND",
+        "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH",
+        "CONNECTIONERROR", "CONNECTTIMEOUTERROR", "NEWCONNECTIONERROR",
+        "NAMERESOLUTIONERROR", "MAXRETRYERROR", "SOCKET.GAIERROR",
+    ]
+    for pattern in network_patterns:
+        if pattern in stderr_upper:
+            return (
+                "network",
+                f"{pkg_manager} could not reach the package registry. "
+                "Verify that the container has outbound internet access "
+                "or configure CCAS_UPSTREAM_HTTPS_PROXY for proxy environments.",
+            )
+
+    # TLS/certificate errors
+    tls_patterns = [
+        "UNABLE_TO_GET_ISSUER_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+        "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID",
+        "SSLERROR", "SSL_ERROR", "CERTIFICATE VERIFY FAILED",
+    ]
+    for pattern in tls_patterns:
+        if pattern in stderr_upper:
+            return (
+                "tls",
+                "TLS/certificate error. This often occurs in proxy "
+                "environments where the proxy performs TLS inspection. "
+                "Check proxy certificate configuration.",
+            )
+
+    # Package not found
+    if pkg_manager == "npm" and "E404" in stderr:
+        return (
+            "not_found",
+            "Package not found. Verify the package name and that it exists in the registry.",
+        )
+    pip_not_found = [
+        "NO MATCHING DISTRIBUTION FOUND",
+        "COULD NOT FIND A VERSION THAT SATISFIES",
+    ]
+    for pattern in pip_not_found:
+        if pattern in stderr_upper:
+            return (
+                "not_found",
+                "Package not found. Verify the package name and that it exists in the registry.",
+            )
+
+    # Permission/auth errors
+    permission_patterns = ["E401", "E403", "401 UNAUTHORIZED", "403 FORBIDDEN"]
+    for pattern in permission_patterns:
+        if pattern in stderr_upper:
+            return (
+                "permission",
+                "Access denied by the package registry. Check authentication configuration.",
+            )
+
+    return ("unknown", "")
+
+
+def _build_proxy_env() -> dict[str, str] | None:
+    """
+    Build subprocess environment with proxy variables for package installation.
+
+    Translates CCAS upstream proxy settings (CCAS_UPSTREAM_HTTP_PROXY,
+    CCAS_UPSTREAM_HTTPS_PROXY) into standard HTTP_PROXY/HTTPS_PROXY
+    environment variables that npm and pip understand.
+
+    Returns:
+        Environment dict with proxy vars overlaid on current env, or
+        None if no CCAS proxy is configured (subprocess inherits env as-is).
+    """
+    from .config import get_settings
+
+    settings = get_settings()
+
+    http_proxy = settings.upstream_http_proxy
+    https_proxy = settings.upstream_https_proxy
+
+    if not http_proxy and not https_proxy:
+        return None
+
+    env = os.environ.copy()
+
+    if http_proxy:
+        env["HTTP_PROXY"] = http_proxy
+        env["http_proxy"] = http_proxy
+
+    if https_proxy:
+        env["HTTPS_PROXY"] = https_proxy
+        env["https_proxy"] = https_proxy
+
+    return env
+
+
+# =============================================================================
 # Package Manager Detection & Name Derivation
 # =============================================================================
 
@@ -218,6 +337,7 @@ def install_npm_package(
     package: str,
     server_name: str,
     description: str,
+    timeout: int = 59,
 ) -> McpServerEntry:
     """
     Install an npm MCP package and register it.
@@ -246,21 +366,52 @@ def install_npm_package(
             "Install Node.js to use npm packages."
         )
 
+    proxy_env = _build_proxy_env()
+    if proxy_env:
+        logger.info("npm_install_using_proxy", package=package)
     try:
         result = subprocess.run(
-            [npm_path, "install", "--save", package],
+            [npm_path, "install", "--save",
+             "--fetch-retries=1", "--fetch-retry-mintimeout=5000",
+             package],
             cwd=str(npm_dir),
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=timeout,
+            env=proxy_env,
         )
-    except subprocess.TimeoutExpired:
-        raise InstallError("npm install timed out after 120 seconds")
+    except subprocess.TimeoutExpired as exc:
+        partial_stderr = exc.stderr or ""
+        if isinstance(partial_stderr, bytes):
+            partial_stderr = partial_stderr.decode(errors="replace")
+        logger.warning(
+            "npm_install_timeout",
+            package=package,
+            timeout_seconds=timeout,
+            stderr=partial_stderr.strip()[:2000],
+        )
+        raise InstallError(
+            f"npm install timed out after {timeout} seconds. "
+            "This often indicates a network connectivity issue \u2014 "
+            "verify outbound internet access or check CCAS_UPSTREAM_HTTPS_PROXY "
+            "configuration. For large packages, retry with a higher timeout."
+        )
     except Exception as e:
         raise InstallError(f"npm install failed: {e}")
 
     if result.returncode != 0:
-        raise InstallError(f"npm install failed: {result.stderr}")
+        category, hint = _classify_install_error(result.stderr, "npm")
+        logger.warning(
+            "npm_install_failed",
+            package=package,
+            error_category=category,
+            hint=hint,
+            stderr=result.stderr.strip()[:2000],
+            returncode=result.returncode,
+        )
+        if hint:
+            raise InstallError(f"npm install failed: {hint}")
+        raise InstallError(f"npm install failed: {result.stderr.strip()[:500]}")
 
     logger.info("npm_install_succeeded", package=package)
 
@@ -295,6 +446,7 @@ def install_pip_package(
     package: str,
     server_name: str,
     description: str,
+    timeout: int = 59,
 ) -> McpServerEntry:
     """
     Install a pip MCP package into an isolated venv and register it.
@@ -334,20 +486,49 @@ def install_pip_package(
     if not venv_pip.is_file():
         raise InstallError(f"pip not found in venv at {venv_pip}")
 
+    proxy_env = _build_proxy_env()
+    if proxy_env:
+        logger.info("pip_install_using_proxy", package=package)
     try:
         result = subprocess.run(
-            [str(venv_pip), "install", package],
+            [str(venv_pip), "install", "--retries", "1", package],
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=timeout,
+            env=proxy_env,
         )
-    except subprocess.TimeoutExpired:
-        raise InstallError("pip install timed out after 120 seconds")
+    except subprocess.TimeoutExpired as exc:
+        partial_stderr = exc.stderr or ""
+        if isinstance(partial_stderr, bytes):
+            partial_stderr = partial_stderr.decode(errors="replace")
+        logger.warning(
+            "pip_install_timeout",
+            package=package,
+            timeout_seconds=timeout,
+            stderr=partial_stderr.strip()[:2000],
+        )
+        raise InstallError(
+            f"pip install timed out after {timeout} seconds. "
+            "This often indicates a network connectivity issue \u2014 "
+            "verify outbound internet access or check CCAS_UPSTREAM_HTTPS_PROXY "
+            "configuration. For large packages, retry with a higher timeout."
+        )
     except Exception as e:
         raise InstallError(f"pip install failed: {e}")
 
     if result.returncode != 0:
-        raise InstallError(f"pip install failed: {result.stderr}")
+        category, hint = _classify_install_error(result.stderr, "pip")
+        logger.warning(
+            "pip_install_failed",
+            package=package,
+            error_category=category,
+            hint=hint,
+            stderr=result.stderr.strip()[:2000],
+            returncode=result.returncode,
+        )
+        if hint:
+            raise InstallError(f"pip install failed: {hint}")
+        raise InstallError(f"pip install failed: {result.stderr.strip()[:500]}")
 
     logger.info("pip_install_succeeded", package=package)
 
@@ -404,6 +585,7 @@ def uninstall_package(mcp_dir: Path, entry: McpServerEntry) -> None:
                     capture_output=True,
                     text=True,
                     timeout=60,
+                    env=_build_proxy_env(),
                 )
                 if result.returncode == 0:
                     logger.info("npm_uninstall_succeeded", package=entry.package)
@@ -429,6 +611,7 @@ def uninstall_package(mcp_dir: Path, entry: McpServerEntry) -> None:
                     capture_output=True,
                     text=True,
                     timeout=60,
+                    env=_build_proxy_env(),
                 )
                 if result.returncode == 0:
                     logger.info("pip_uninstall_succeeded", package=entry.package)
