@@ -582,3 +582,236 @@ class TestProactiveTimeout:
         assert result.is_error is True
         assert result.is_timeout is False
         assert "SDK exploded" in result.error
+
+
+# =============================================================================
+# Proxy Env Var Injection — Unit Tests
+# =============================================================================
+
+
+class TestProxyEnvVarInjection:
+    """Tests that CCAS_UPSTREAM_*_PROXY settings are propagated as
+    standard HTTPS_PROXY/HTTP_PROXY env vars to the CLI subprocess."""
+
+    def _make_runner(self, tmp_path: Path, **overrides) -> ClaudeRunner:
+        settings = _make_settings(tmp_path, preflight_url="", **overrides)
+        with patch("src.claude_runner.ClaudeRunner._check_sdk_available", return_value=True), \
+             patch("src.claude_runner.ClaudeRunner._check_bwrap_status"), \
+             patch("src.claude_runner.ClaudeRunner._check_upstream_proxy_config"):
+            return ClaudeRunner(settings=settings)
+
+    def _run_and_capture_env(self, runner, tmp_path, job_meta):
+        """Run a job with a mock SDK and return the env dict passed to
+        ClaudeAgentOptions."""
+        import asyncio
+
+        job_dir = tmp_path / "jobs" / job_meta.job_id
+        (job_dir / "input").mkdir(parents=True)
+        (job_dir / "output").mkdir(parents=True)
+
+        captured_env = {}
+
+        original_init = None
+
+        def _capture_options(*args, **kwargs):
+            """Intercept ClaudeAgentOptions to capture the env dict."""
+            captured_env.update(kwargs.get("env", {}))
+            return MagicMock(**kwargs)
+
+        async def _hanging():
+            await asyncio.Event().wait()
+            yield
+
+        mock_client = AsyncMock()
+        mock_client.query = AsyncMock()
+        mock_client.receive_response = _hanging
+        mock_client.interrupt = AsyncMock()
+
+        mock_sdk_cls = MagicMock()
+        mock_sdk_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_sdk_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with _patch_execute_dependencies() as stack:
+            stack.enter_context(
+                patch("claude_agent_sdk.ClaudeSDKClient", mock_sdk_cls)
+            )
+            stack.enter_context(
+                patch("claude_agent_sdk.ClaudeAgentOptions", side_effect=_capture_options)
+            )
+
+            asyncio.get_event_loop().run_until_complete(
+                runner.run(
+                    job_meta=job_meta,
+                    job_dir=job_dir,
+                    anthropic_key="sk-ant-test-dummy",
+                )
+            )
+
+        return captured_env
+
+    @pytest.mark.asyncio
+    async def test_https_proxy_injected(self, tmp_path):
+        """When CCAS_UPSTREAM_HTTPS_PROXY is set, HTTPS_PROXY and
+        https_proxy are in the CLI env."""
+        runner = self._make_runner(
+            tmp_path, upstream_https_proxy="http://proxy.corp:3128"
+        )
+        job_meta = _make_job_meta(timeout_seconds=1)
+        job_dir = tmp_path / "jobs" / job_meta.job_id
+        (job_dir / "input").mkdir(parents=True)
+        (job_dir / "output").mkdir(parents=True)
+
+        captured = {}
+
+        def _capture_opts(*args, **kwargs):
+            captured.update(kwargs.get("env", {}))
+            return MagicMock(**kwargs)
+
+        async def _hang():
+            await asyncio.Event().wait()
+            yield
+
+        mock_client = AsyncMock()
+        mock_client.query = AsyncMock()
+        mock_client.receive_response = _hang
+        mock_client.interrupt = AsyncMock()
+
+        mock_sdk_cls = MagicMock()
+        mock_sdk_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_sdk_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with _patch_execute_dependencies() as stack:
+            stack.enter_context(patch("claude_agent_sdk.ClaudeSDKClient", mock_sdk_cls))
+            stack.enter_context(patch("claude_agent_sdk.ClaudeAgentOptions", side_effect=_capture_opts))
+
+            await runner.run(job_meta=job_meta, job_dir=job_dir, anthropic_key="sk-ant-test-dummy")
+
+        assert captured["HTTPS_PROXY"] == "http://proxy.corp:3128"
+        assert captured["https_proxy"] == "http://proxy.corp:3128"
+        assert "HTTP_PROXY" not in captured
+        assert "http_proxy" not in captured
+
+    @pytest.mark.asyncio
+    async def test_http_proxy_injected(self, tmp_path):
+        """When CCAS_UPSTREAM_HTTP_PROXY is set, HTTP_PROXY and
+        http_proxy are in the CLI env."""
+        runner = self._make_runner(
+            tmp_path, upstream_http_proxy="http://proxy.corp:3128"
+        )
+        job_meta = _make_job_meta(timeout_seconds=1)
+        job_dir = tmp_path / "jobs" / job_meta.job_id
+        (job_dir / "input").mkdir(parents=True)
+        (job_dir / "output").mkdir(parents=True)
+
+        captured = {}
+
+        def _capture_opts(*args, **kwargs):
+            captured.update(kwargs.get("env", {}))
+            return MagicMock(**kwargs)
+
+        async def _hang():
+            await asyncio.Event().wait()
+            yield
+
+        mock_client = AsyncMock()
+        mock_client.query = AsyncMock()
+        mock_client.receive_response = _hang
+        mock_client.interrupt = AsyncMock()
+
+        mock_sdk_cls = MagicMock()
+        mock_sdk_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_sdk_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with _patch_execute_dependencies() as stack:
+            stack.enter_context(patch("claude_agent_sdk.ClaudeSDKClient", mock_sdk_cls))
+            stack.enter_context(patch("claude_agent_sdk.ClaudeAgentOptions", side_effect=_capture_opts))
+
+            await runner.run(job_meta=job_meta, job_dir=job_dir, anthropic_key="sk-ant-test-dummy")
+
+        assert captured["HTTP_PROXY"] == "http://proxy.corp:3128"
+        assert captured["http_proxy"] == "http://proxy.corp:3128"
+        assert "HTTPS_PROXY" not in captured
+        assert "https_proxy" not in captured
+
+    @pytest.mark.asyncio
+    async def test_both_proxies_injected(self, tmp_path):
+        """When both upstream proxies are set, all four vars are present."""
+        runner = self._make_runner(
+            tmp_path,
+            upstream_https_proxy="http://proxy.corp:3128",
+            upstream_http_proxy="http://proxy.corp:8080",
+        )
+        job_meta = _make_job_meta(timeout_seconds=1)
+        job_dir = tmp_path / "jobs" / job_meta.job_id
+        (job_dir / "input").mkdir(parents=True)
+        (job_dir / "output").mkdir(parents=True)
+
+        captured = {}
+
+        def _capture_opts(*args, **kwargs):
+            captured.update(kwargs.get("env", {}))
+            return MagicMock(**kwargs)
+
+        async def _hang():
+            await asyncio.Event().wait()
+            yield
+
+        mock_client = AsyncMock()
+        mock_client.query = AsyncMock()
+        mock_client.receive_response = _hang
+        mock_client.interrupt = AsyncMock()
+
+        mock_sdk_cls = MagicMock()
+        mock_sdk_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_sdk_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with _patch_execute_dependencies() as stack:
+            stack.enter_context(patch("claude_agent_sdk.ClaudeSDKClient", mock_sdk_cls))
+            stack.enter_context(patch("claude_agent_sdk.ClaudeAgentOptions", side_effect=_capture_opts))
+
+            await runner.run(job_meta=job_meta, job_dir=job_dir, anthropic_key="sk-ant-test-dummy")
+
+        assert captured["HTTPS_PROXY"] == "http://proxy.corp:3128"
+        assert captured["https_proxy"] == "http://proxy.corp:3128"
+        assert captured["HTTP_PROXY"] == "http://proxy.corp:8080"
+        assert captured["http_proxy"] == "http://proxy.corp:8080"
+
+    @pytest.mark.asyncio
+    async def test_no_proxy_when_not_configured(self, tmp_path):
+        """When no upstream proxy is configured, no proxy vars are injected."""
+        runner = self._make_runner(tmp_path)
+        job_meta = _make_job_meta(timeout_seconds=1)
+        job_dir = tmp_path / "jobs" / job_meta.job_id
+        (job_dir / "input").mkdir(parents=True)
+        (job_dir / "output").mkdir(parents=True)
+
+        captured = {}
+
+        def _capture_opts(*args, **kwargs):
+            captured.update(kwargs.get("env", {}))
+            return MagicMock(**kwargs)
+
+        async def _hang():
+            await asyncio.Event().wait()
+            yield
+
+        mock_client = AsyncMock()
+        mock_client.query = AsyncMock()
+        mock_client.receive_response = _hang
+        mock_client.interrupt = AsyncMock()
+
+        mock_sdk_cls = MagicMock()
+        mock_sdk_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_sdk_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with _patch_execute_dependencies() as stack:
+            stack.enter_context(patch("claude_agent_sdk.ClaudeSDKClient", mock_sdk_cls))
+            stack.enter_context(patch("claude_agent_sdk.ClaudeAgentOptions", side_effect=_capture_opts))
+
+            await runner.run(job_meta=job_meta, job_dir=job_dir, anthropic_key="sk-ant-test-dummy")
+
+        assert "HTTPS_PROXY" not in captured
+        assert "https_proxy" not in captured
+        assert "HTTP_PROXY" not in captured
+        assert "http_proxy" not in captured
+        assert "ANTHROPIC_API_KEY" in captured

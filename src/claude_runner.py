@@ -729,13 +729,38 @@ class ClaudeRunner:
         else:
             resolved_setting_sources = [s.strip() for s in raw_sources.split(",") if s.strip()]
 
+        # Build environment for the CLI subprocess.
+        # Upstream proxy settings (CCAS_UPSTREAM_*_PROXY) are propagated
+        # as standard HTTP_PROXY/HTTPS_PROXY env vars so the CLI can
+        # reach the Anthropic API through a corporate proxy.  When the
+        # bwrap sandbox is active, the inner wrapper script overrides
+        # these with the socat bridge address (http://127.0.0.1:3128).
+        cli_env: dict[str, str] = {"ANTHROPIC_API_KEY": anthropic_key}
+
+        upstream_https = self._settings.upstream_https_proxy.strip()
+        upstream_http = self._settings.upstream_http_proxy.strip()
+        if upstream_https:
+            cli_env["HTTPS_PROXY"] = upstream_https
+            cli_env["https_proxy"] = upstream_https
+        if upstream_http:
+            cli_env["HTTP_PROXY"] = upstream_http
+            cli_env["http_proxy"] = upstream_http
+
+        if upstream_https or upstream_http:
+            logger.info(
+                "proxy_env_vars_injected",
+                job_id=job_id,
+                https_proxy=bool(upstream_https),
+                http_proxy=bool(upstream_http),
+            )
+
         options = ClaudeAgentOptions(
             cwd=str(input_dir),
             allowed_tools=allowed_tools,
             permission_mode="acceptEdits",
             can_use_tool=permission_handler,
             max_turns=200,  # Reasonable limit
-            env={"ANTHROPIC_API_KEY": anthropic_key},
+            env=cli_env,
             setting_sources=resolved_setting_sources,
         )
 

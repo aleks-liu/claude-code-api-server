@@ -6,10 +6,10 @@
 # =============================================================================
 ARG PYTHON_VERSION=3.14
 ARG NODE_MAJOR=20
-ARG CLAUDE_CODE_VERSION=2.1.71
+ARG CLAUDE_CODE_VERSION=2.1.81
 ARG GOSU_VERSION=1.19
 ARG JQ_VERSION=1.8.1
-ARG SANDBOX_RUNTIME_VERSION=0.0.38
+ARG SANDBOX_RUNTIME_VERSION=0.0.42
 
 # =============================================================================
 # Build stage
